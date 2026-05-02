@@ -1,0 +1,36 @@
+{
+  "scenario": "rdbms_then_mcp_cascade",
+  "description": "Sample signals simulating primary DB stress followed by MCP host failures (use with send-sample-signals script).",
+  "signals": [
+    {
+      "componentId": "RDBMS_PRIMARY",
+      "severity": "P0",
+      "message": "connection pool exhausted",
+      "metadata": { "errorCode": "POOL_TIMEOUT", "activeConnections": 500 }
+    },
+    {
+      "componentId": "RDBMS_PRIMARY",
+      "severity": "P0",
+      "message": "replication lag critical",
+      "metadata": { "lagSeconds": 48, "replica": "replica-2" }
+    },
+    {
+      "componentId": "API_PAYMENTS",
+      "severity": "P1",
+      "message": "elevated 5xx from DB timeouts",
+      "metadata": { "p99Ms": 3200 }
+    },
+    {
+      "componentId": "MCP_HOST_EAST",
+      "severity": "P1",
+      "message": "tool registry heartbeat failures",
+      "metadata": { "lastOk": "2026-04-30T10:12:01Z", "failures": 12 }
+    },
+    {
+      "componentId": "CACHE_CLUSTER_01",
+      "severity": "P2",
+      "message": "latency spike during DB recovery",
+      "metadata": { "p99Ms": 85, "baselineMs": 12 }
+    }
+  ]
+}

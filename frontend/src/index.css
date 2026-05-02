@@ -1,0 +1,20 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+}
+
+body {
+  @apply bg-surface-50 text-slate-800 min-h-screen antialiased;
+  background-image:
+    radial-gradient(ellipse 100% 80% at 50% -30%, rgba(13, 148, 136, 0.08), transparent),
+    radial-gradient(ellipse 70% 50% at 100% 0%, rgba(148, 163, 184, 0.12), transparent);
+}
+
+@layer utilities {
+  .text-balance {
+    text-wrap: balance;
+  }
+}

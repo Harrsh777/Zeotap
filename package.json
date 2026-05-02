@@ -1,0 +1,14 @@
+{
+  "name": "ims-system",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Mission-Critical Incident Management System monorepo",
+  "scripts": {
+    "install:all": "npm install && cd backend && npm install && cd ../frontend && npm install",
+    "dev:backend": "cd backend && npm run dev",
+    "dev:frontend": "cd frontend && npm run dev",
+    "docker:up": "docker compose up -d",
+    "docker:down": "docker compose down",
+    "test": "cd backend && npm test"
+  }
+}

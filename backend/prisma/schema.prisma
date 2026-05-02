@@ -1,0 +1,48 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum IncidentStatus {
+  OPEN
+  INVESTIGATING
+  RESOLVED
+  CLOSED
+}
+
+model Incident {
+  id          String          @id @default(uuid())
+  componentId String          @map("component_id")
+  severity    String
+  status      IncidentStatus  @default(OPEN)
+  startTime   DateTime        @map("start_time")
+  endTime     DateTime?       @map("end_time")
+  mttr        Int?
+  createdAt   DateTime        @default(now()) @map("created_at")
+  updatedAt   DateTime        @updatedAt @map("updated_at")
+  rca         Rca?
+
+  @@index([componentId])
+  @@index([status, severity])
+  @@index([componentId, startTime])
+  @@map("incidents")
+}
+
+model Rca {
+  id              String   @id @default(uuid())
+  incidentId      String   @unique @map("incident_id")
+  category        String
+  fixApplied      String   @map("fix_applied")
+  preventionSteps String   @map("prevention_steps")
+  incidentStart   DateTime @map("incident_start")
+  incidentEnd     DateTime @map("incident_end")
+  submittedAt     DateTime @default(now()) @map("submitted_at")
+
+  incident Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  @@map("rcas")
+}
