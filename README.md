@@ -1,12 +1,14 @@
 # Incident Management System (IMS)
 
-Full-stack system for ingesting high-volume **signals**, debouncing them into **incidents**, caching active state for the dashboard, and closing work only with a complete **Root Cause Analysis (RCA)**.
+This repo was built for an **engineering assignment**: show how I’d design an incident pipeline end-to-end—**scalability, async boundaries, and a clear source of truth**—not ship a production SaaS. Product expectations live in [`docs/CLIENT_SPEC.md`](docs/CLIENT_SPEC.md).
 
-Product and API expectations are summarized in [`docs/CLIENT_SPEC.md`](docs/CLIENT_SPEC.md).
+The stack ingests noisy **signals**, debounces them into **incidents**, keeps a hot cache for the dashboard, and only allows **CLOSED** when an RCA is complete.
 
 ---
 
 ## Architecture
+
+The diagram below is the **steady-state mental model** after a few iterations (early drafts had fewer boxes; the ingest path stayed: accept → queue → worker → stores). Mermaid is tidy on purpose so reviewers can scan it fast—it’s not pretending I drew it on a napkin first.
 
 ```mermaid
 flowchart TB
@@ -47,11 +49,13 @@ flowchart TB
   DEB --> RD
 ```
 
-| Path | Behavior |
-|------|----------|
-| **Ingest** | `POST /api/signal` enqueues work; workers create **one Postgres incident per `componentId` per 10s window** and persist every raw signal in **MongoDB** linked to that incident. |
-| **Active list** | `GET /api/incidents/active` reads Redis (`ims:active_incidents`); on miss it **rebuilds from PostgreSQL** and refreshes the cache. |
-| **Close** | Transition to **CLOSED** requires a **complete RCA** (category, fix, prevention, valid timestamps). MTTR uses incident start and RCA end time. |
+| Path | What actually happens |
+|------|------------------------|
+| **Ingest** | `POST /api/signal` pushes work to BullMQ. Workers collapse traffic to **one new Postgres incident per `componentId` per 10s window** and dump every raw payload into **MongoDB** for audit / drill-down. |
+| **Active list** | `GET /api/incidents/active` hits Redis (`ims:active_incidents`); cache miss → **rebuild from Postgres** then fill Redis (slower path, but consistent). |
+| **Close** | **CLOSED** needs a full RCA. MTTR = incident **start** (first signal) → **RCA submit** time (`submitted_at`), not the “incident end” datetime on the form. |
+
+**Why Redis for both queue and cache:** One operational dependency to run locally (Docker), and the same store powers BullMQ, debounce keys, and the active-incident snapshot. **Tradeoff:** Redis becomes a single point of pressure—if it’s unhappy, queue + cache + debounce all hurt together.
 
 ---
 
@@ -66,6 +70,8 @@ flowchart TB
 | Hot cache | Redis (ioredis) |
 | UI | React, Vite, Tailwind, Axios |
 
+I stayed on **Node + TypeScript** so the API, worker, and shared types live in one ecosystem; **Prisma** over raw SQL for speed of iteration on the schema.
+
 ---
 
 ## Prerequisites
@@ -77,7 +83,8 @@ flowchart TB
 
 ## Run locally
 
-All paths below assume you are in the **`ims-system`** directory (repository root for this app).
+Working directory: **`ims-system`** (app root).  
+Shell note: **`npm` commands are the same in bash, PowerShell, and cmd**—only copy/env snippets differ on Windows (see step 3).
 
 ### 1. Start databases
 
@@ -85,17 +92,15 @@ All paths below assume you are in the **`ims-system`** directory (repository roo
 docker compose up -d
 ```
 
-Wait until services are healthy: **PostgreSQL** `5432`, **Redis** `6379`, **MongoDB** `27017`.
+Wait until **PostgreSQL** `5432`, **Redis** `6379`, **MongoDB** `27017` are up.
 
 ### 2. Install dependencies
-
-From `ims-system/`:
 
 ```bash
 npm run install:all
 ```
 
-This installs root, `backend/`, and `frontend/` packages. Alternatively: run `npm install` in each of those three places yourself.
+That installs root, `backend/`, and `frontend/`, or install each package yourself.
 
 ### 3. Configure the backend
 
@@ -104,14 +109,14 @@ cd backend
 cp .env.example .env
 ```
 
-On Windows (PowerShell or CMD):
+Windows:
 
 ```powershell
 cd backend
 copy .env.example .env
 ```
 
-Edit **`.env`** if your Docker ports or credentials differ from the defaults in `.env.example`.
+Edit **`.env`** if ports or credentials differ from `.env.example`.
 
 ### 4. Database schema
 
@@ -121,32 +126,28 @@ npx prisma generate
 npx prisma migrate dev
 ```
 
-Use a migration name when prompted the first time (e.g. `init`), or rely on your existing migration history.
+First run: pick a migration name (e.g. `init`) or use existing migrations.
 
-### 5. Start the API and worker
-
-The dev server runs the HTTP API and BullMQ worker together.
+### 5. API + worker
 
 ```bash
 cd backend
 npm run dev
 ```
 
-API base URL: **http://localhost:4000**  
-Check **http://localhost:4000/health** once dependencies are up.
+API: **http://localhost:4000** — smoke **http://localhost:4000/health** after deps are healthy.
 
-### 6. Start the UI
+### 6. UI
 
-In a **second** terminal:
+Second terminal:
 
 ```bash
 cd frontend
 npm run dev
 ```
 
-App: **http://localhost:5173**
-
-In development, Vite proxies `/api`, `/health`, and `/metrics` to `http://localhost:4000` (see `frontend/vite.config.ts`). For a custom API origin, set **`VITE_API_URL`** in `frontend/.env` (optional).
+App: **http://localhost:5173**  
+Vite proxies `/api`, `/health`, `/metrics` to the backend (`frontend/vite.config.ts`). Optional: **`VITE_API_URL`** in `frontend/.env` for a non-default API origin.
 
 ---
 
@@ -154,12 +155,12 @@ In development, Vite proxies `/api`, `/health`, and `/metrics` to `http://localh
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `DATABASE_URL` | Yes | PostgreSQL connection string (matches Docker Compose by default). |
-| `REDIS_URL` | Yes | Redis URL for BullMQ and the active-incidents cache. |
-| `MONGODB_URI` | Yes | MongoDB connection string for raw signals. |
+| `DATABASE_URL` | Yes | PostgreSQL (Docker defaults in `.env.example`). |
+| `REDIS_URL` | Yes | BullMQ + active-incident cache + timeseries hot path. |
+| `MONGODB_URI` | Yes | Raw signals + timeseries bucket collection. |
 | `PORT` | No | HTTP port (default **4000**). |
-| `NODE_ENV` | No | Typical values: `development`, `production`. |
-| `SIGNAL_RATE_LIMIT_RPS` | No | Max `POST /api/signal` requests per second (1s window). Default **100**. Set to **0** to disable (e.g. load testing). |
+| `NODE_ENV` | No | e.g. `development`, `production`. |
+| `SIGNAL_RATE_LIMIT_RPS` | No | Cap on `POST /api/signal` per second (1s window). Default **100**. Set **0** to turn off (load tests). |
 
 ---
 
@@ -169,12 +170,10 @@ From **`ims-system/`**:
 
 | Script | Purpose |
 |--------|---------|
-| `npm run install:all` | Install dependencies for root, backend, and frontend. |
-| `npm run docker:up` | `docker compose up -d` |
-| `npm run docker:down` | `docker compose down` |
-| `npm run dev:backend` | Start backend dev server from repo root. |
-| `npm run dev:frontend` | Start frontend dev server from repo root. |
-| `npm test` | Run backend unit tests. |
+| `npm run install:all` | Install root, backend, frontend. |
+| `npm run docker:up` / `docker:down` | Compose helpers. |
+| `npm run dev:backend` / `dev:frontend` | Dev servers from repo root. |
+| `npm test` | Backend unit tests (`cd backend && npm test`). |
 
 ---
 
@@ -188,7 +187,7 @@ cd backend && npm run build && npm run start
 cd frontend && npm run build && npm run preview
 ```
 
-For production, point the UI at the real API (e.g. `VITE_API_URL`) and serve the built static assets behind your reverse proxy.
+For real deploys, set **`VITE_API_URL`** and put the static build behind your proxy.
 
 ---
 
@@ -196,46 +195,115 @@ For production, point the UI at the real API (e.g. `VITE_API_URL`) and serve the
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/health` | Dependency checks (Redis, MongoDB, Postgres). |
-| POST | `/api/signal` | Ingest `{ componentId, message, severity }` (queued). |
+| GET | `/health` | Redis, MongoDB, Postgres checks. |
+| POST | `/api/signal` | Ingest signal (queued). |
 | GET | `/api/incidents/active` | Active incidents (cache-backed). |
-| GET | `/api/incidents/:id` | Incident detail + RCA. |
-| PATCH | `/api/incidents/:id/status` | Lifecycle updates (CLOSED requires complete RCA). |
-| POST | `/api/incidents/:id/rca` | Create or update RCA. |
+| GET | `/api/incidents/:id` | Detail + RCA. |
+| PATCH | `/api/incidents/:id/status` | Lifecycle (CLOSED needs RCA). |
+| POST | `/api/incidents/:id/rca` | Upsert RCA. |
+| GET | `/metrics/timeseries` | Per-component signal counts (1h / 24h ranges). |
 
 ---
 
-## Backpressure and resilience
+## Backpressure & resilience (how it behaves under load)
 
-- **Queue-bound ingest:** Under load, work accumulates in **Redis/BullMQ** instead of blocking the API on database writes. Tune Redis memory and job retention (`removeOnComplete` / `removeOnFail`) for production.
-- **Workers:** Default concurrency is **20**; align with DB pool sizes and Mongo write capacity when scaling.
-- **Retries:** Jobs use multiple attempts with exponential backoff for transient failures.
-- **Rate limiting:** `POST /api/signal` is rate-limited (configurable via `SIGNAL_RATE_LIMIT_RPS`).
-- **Cache:** If Redis is unavailable or cold, active incidents are **rebuilt from Postgres** at higher latency.
+- **Queue first:** The HTTP handler tries not to do heavy writes inline—work piles up in **BullMQ** when Postgres/Mongo can’t keep up. That’s the main backpressure lever; tune Redis memory and job retention (`removeOnComplete` / `removeOnFail`) before you pretend this is production-grade.
+- **Workers:** Concurrency defaults to **20**; bumping it without widening DB pools just moves the bottleneck.
+- **Retries:** Jobs retry with backoff on transient failures—not a guarantee of exactly-once semantics everywhere.
+- **Rate limit vs “10k signals/sec”:** The spec talks about **burst resilience** on the processing side; the **HTTP layer defaults to 100 req/s** so you don’t accidentally DOS yourself while developing. For local soak tests, set `SIGNAL_RATE_LIMIT_RPS=0`. **Tradeoff:** real 10k RPS at the edge would need horizontal API replicas + a shared limiter story—out of scope here.
+- **Active cache:** If Redis is down or cold, we fall back to Postgres for the active list—correct but slower.
+
+---
+
+## Limitations (intentional gaps)
+
+- **Timeseries:** There *is* a `/metrics/timeseries` path—minute buckets in **Redis** with **Mongo** as backing store for rollups. It’s **not** Prometheus/Grafana/Cortex; good enough for the assignment dashboard, not a fleet-wide observability platform.
+- **No separate “aggregations sink” product:** The spec mentions time-series aggregations as a layer—we implemented a minimal version instead of a second dedicated pipeline.
+- **Single-region, single compose file:** No K8s manifests, no multi-AZ story.
+- **Authn/z:** API is open on localhost; production would need tokens and likely per-tenant isolation.
+
+---
+
+## Known issues / TODOs / future work
+
+- **Load testing:** Remember to disable or raise rate limits when simulating huge ingest.
+- **Worker scaling:** Only one worker process in dev; horizontal workers need idempotent debounce + DB constraints verified under concurrency.
+- **UI polish:** Functional first; accessibility and deep empty states are thin.
+- **Docs drift:** If behavior changes, sync this README and `CLIENT_SPEC.md`.
 
 ---
 
 ## Tests
+
+From **`ims-system/`**:
+
+```bash
+npm test
+```
+
+Or:
 
 ```bash
 cd backend
 npm test
 ```
 
+**PowerShell:** same commands—no different syntax needed unless you’re chaining shell-specific operators.
+
+---
+
+## Manual verification (PowerShell)
+
+Use these with the **backend running** (`npm run dev` in `backend/`, default **http://localhost:4000**). Confirm results in the UI (**http://localhost:5173**) or **`GET http://localhost:4000/api/incidents/active`** (browser or another terminal).
+
+### 1. Basic signal (sanity check)
+
+```powershell
+Invoke-RestMethod -Uri "http://localhost:4000/api/signal" `
+  -Method Post `
+  -ContentType "application/json" `
+  -Body '{"componentId":"CACHE_CLUSTER_01","severity":"P2","message":"Basic test signal"}'
+```
+
+### 2. Debounce (same component, rapid fire)
+
+**Expect:** roughly **one** incident for `CACHE_CLUSTER_01` in the current debounce window (10s), not twenty—workers collapse bursts per component.
+
+```powershell
+1..20 | ForEach-Object {
+  Invoke-RestMethod -Uri "http://localhost:4000/api/signal" `
+    -Method Post `
+    -ContentType "application/json" `
+    -Body '{"componentId":"CACHE_CLUSTER_01","severity":"P2","message":"Debounce test"}'
+}
+```
+
+### 3. Multiple components (distinct incidents)
+
+**Expect:** **three** incidents (one per component), assuming names don’t collide with existing open incidents.
+
+```powershell
+$components = @("CACHE_CLUSTER_01", "RDBMS_MAIN", "API_GATEWAY")
+
+foreach ($c in $components) {
+  Invoke-RestMethod -Uri "http://localhost:4000/api/signal" `
+    -Method Post `
+    -ContentType "application/json" `
+    -Body "{`"componentId`":`"$c`",`"severity`":`"P1`",`"message`":`"Multi component test`"}"
+}
+```
+
+If you already had incidents from steps 1–2, total active count reflects **all** open rows—reset Postgres/Mongo or close incidents if you need a clean count.
+
 ---
 
 ## Simulation scripts
 
-From **`ims-system/`** (with the API running):
+With the API running, from **`ims-system/`**:
 
 ```bash
-# Many concurrent accepts (adjust count / URL)
 node scripts/simulate-resilience.mjs burst --count=1000 --base=http://localhost:4000
-
-# Debounce behavior: many signals, bounded incidents per component per window
 node scripts/burst-debounce-test.mjs 50 --base http://localhost:4000
-
-# Optional chaos-style probes (Docker; API may error until dependencies recover)
 node scripts/simulate-resilience.mjs chaos --base=http://localhost:4000
 ```
 
